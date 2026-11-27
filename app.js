@@ -1,0 +1,225 @@
+'use strict';
+
+const MAX_STOPS = 4;
+const PROVINCES = /\b(AB|BC|SK|MB|ON|QC|NB|NS|NL|PE|YT|NT|NU)\b/;
+const TAIL = /(?:[A-Za-z0-9] ?){6}$/;
+const TO_DIGIT = { O: '0', I: '1', L: '1', S: '5', B: '8', Z: '2' };
+const TO_LETTER = { 5: 'S', 8: 'B', 2: 'Z' };
+
+const $ = id => document.getElementById(id);
+const screens = ['home', 'working', 'summary', 'error'];
+let currentPlan = null;
+
+function show(name) {
+  screens.forEach(s => { $(s).hidden = s !== name; });
+  window.scrollTo(0, 0);
+}
+
+function fail(message) {
+  $('error-msg').textContent = message;
+  show('error');
+}
+
+function fixPostal(raw) {
+  const c = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (c.length !== 6) return null;
+  const f = [...c].map((ch, i) => (i % 2 === 0 ? TO_LETTER[ch] || ch : TO_DIGIT[ch] || ch)).join('');
+  return /^[A-Z]\d[A-Z]\d[A-Z]\d$/.test(f) ? `${f.slice(0, 3)} ${f.slice(3)}` : null;
+}
+
+function cityLine(line) {
+  const t = line.trim();
+  const m = TAIL.exec(t);
+  if (!m) return null;
+  const postal = fixPostal(m[0]);
+  if (!postal) return null;
+  const city = t.slice(0, m.index).trim().replace(/,\s*$/, '').trim();
+  return PROVINCES.test(city.toUpperCase()) ? { city, postal } : null;
+}
+
+function linesOf(data) {
+  const raw = data.lines || (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines));
+  return raw
+    .map(l => ({ text: (l.text || '').trim(), y: l.bbox ? l.bbox.y0 : 0 }))
+    .filter(l => l.text)
+    .sort((a, b) => a.y - b.y)
+    .map(l => l.text);
+}
+
+function extractAddresses(data) {
+  const lines = linesOf(data);
+  const out = [];
+  lines.forEach((line, i) => {
+    const hit = cityLine(line);
+    if (!hit) return;
+    if (/^\d/.test(hit.city)) out.push(`${hit.city} ${hit.postal}`);
+    else if (i > 0) out.push(`${lines[i - 1]}, ${hit.city} ${hit.postal}`);
+  });
+  return out;
+}
+
+async function readScreenshots(files, onProgress) {
+  const worker = await Tesseract.createWorker('eng', 1, {
+    logger: m => {
+      if (m.status === 'recognizing text') onProgress(Math.round(m.progress * 100));
+    },
+  });
+  try {
+    const found = [];
+    for (const file of files) {
+      const { data } = await worker.recognize(file);
+      found.push(...extractAddresses(data));
+    }
+    const seen = new Set();
+    return found.filter(a => {
+      const k = a.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  } finally {
+    await worker.terminate();
+  }
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function geocode(address) {
+  const attempts = [address, address.replace(/\s[A-Z]\d[A-Z] ?\d[A-Z]\d$/, '')];
+  for (const q of attempts) {
+    const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=ca&q=' + encodeURIComponent(q);
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (res.ok) {
+      const arr = await res.json();
+      if (arr.length) return { lat: parseFloat(arr[0].lat), lng: parseFloat(arr[0].lon) };
+    }
+    await sleep(1100);
+  }
+  return null;
+}
+
+function currentLocation() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('Location is not available on this device.'));
+    navigator.geolocation.getCurrentPosition(
+      p => resolve({ lat: p.coords.latitude, lng: p.coords.longitude }),
+      () => reject(new Error('Allow location access to see travel times from where you are.')),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 },
+    );
+  });
+}
+
+async function driveLegs(points) {
+  const coords = points.map(p => `${p.lng},${p.lat}`).join(';');
+  const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=false`);
+  if (!res.ok) throw new Error('Routing service unavailable.');
+  const json = await res.json();
+  if (json.code !== 'Ok') throw new Error('No driving route found.');
+  return json.routes[0].legs.map(l => ({ seconds: l.duration, meters: l.distance }));
+}
+
+async function buildPlan(addresses, setMsg) {
+  const legs = addresses.map(address => ({ address, minutes: null, km: null, arrival: null }));
+  let note = null;
+  try {
+    setMsg('Getting your location…');
+    const here = await currentLocation();
+    setMsg('Finding locations…');
+    const points = [here];
+    for (let i = 0; i < addresses.length; i++) {
+      if (i > 0) await sleep(1100);
+      const p = await geocode(addresses[i]);
+      if (!p) throw new Error('Couldn\'t place one of the addresses on the map, so travel times are unavailable.');
+      points.push(p);
+    }
+    setMsg('Calculating arrival times…');
+    const times = await driveLegs(points);
+    let clock = Date.now();
+    times.forEach((t, i) => {
+      clock += t.seconds * 1000;
+      legs[i].minutes = Math.round(t.seconds / 60);
+      legs[i].km = t.meters / 1000;
+      legs[i].arrival = new Date(clock);
+    });
+  } catch (e) {
+    note = (e.message || 'Travel times are unavailable.') + ' You can still open the route in Google Maps.';
+  }
+  return { legs, note };
+}
+
+function esc(s) {
+  return s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function renderSummary(plan) {
+  const timed = plan.legs.every(l => l.minutes !== null);
+  if (timed) {
+    const min = plan.legs.reduce((a, l) => a + l.minutes, 0);
+    const km = plan.legs.reduce((a, l) => a + l.km, 0);
+    $('totals').textContent = `${min} min, ${km.toFixed(1)} km in total`;
+  } else {
+    $('totals').textContent = `${plan.legs.length} stop${plan.legs.length === 1 ? '' : 's'}, in screenshot order`;
+  }
+  $('note').hidden = !plan.note;
+  $('note').textContent = plan.note || '';
+  $('legs').innerHTML = plan.legs.map((l, i) => {
+    const meta = l.minutes === null
+      ? ''
+      : `<div class="meta">${i === 0 ? 'From your location: ' : ''}${l.minutes} min, ${l.km.toFixed(1)} km</div>
+         <div class="eta">Arrive around ${l.arrival.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</div>`;
+    return `<div class="leg"><div class="badge">${String.fromCharCode(65 + i)}</div>
+      <div><div class="addr">${esc(l.address)}</div>${meta}</div></div>`;
+  }).join('');
+  show('summary');
+}
+
+function mapsUrl(addresses) {
+  const enc = encodeURIComponent;
+  let query = 'api=1&travelmode=driving&destination=' + enc(addresses[addresses.length - 1]);
+  if (addresses.length > 1) query += '&waypoints=' + addresses.slice(0, -1).map(enc).join('%7C');
+  return { web: 'https://www.google.com/maps/dir/?' + query, query };
+}
+
+function openMaps(addresses) {
+  const { web, query } = mapsUrl(addresses);
+  if (/Android/i.test(navigator.userAgent)) {
+    const fallback = encodeURIComponent(web);
+    window.location.href =
+      `intent://www.google.com/maps/dir/?${query}#Intent;scheme=https;package=com.google.android.apps.maps;S.browser_fallback_url=${fallback};end`;
+  } else {
+    window.open(web, '_blank', 'noopener');
+  }
+}
+
+$('add').addEventListener('click', () => $('file').click());
+
+$('file').addEventListener('change', async e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (!files.length) return;
+  show('working');
+  const setMsg = t => { $('working-msg').textContent = t; };
+  try {
+    setMsg('Reading screenshot…');
+    const addresses = await readScreenshots(files, p => setMsg(`Reading screenshot… ${p}%`));
+    if (!addresses.length) return fail('No addresses found. Use a clear screenshot of the drop-off list.');
+    if (addresses.length > MAX_STOPS) return fail(`Found ${addresses.length} addresses. The limit is ${MAX_STOPS}.`);
+    currentPlan = await buildPlan(addresses, setMsg);
+    renderSummary(currentPlan);
+  } catch (err) {
+    fail('Couldn\'t read that screenshot. Check your connection and try again.');
+  }
+});
+
+$('open').addEventListener('click', () => {
+  if (!currentPlan) return;
+  openMaps(currentPlan.legs.map(l => l.address));
+  currentPlan = null;
+  setTimeout(() => show('home'), 400);
+});
+
+$('back').addEventListener('click', () => show('home'));
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
