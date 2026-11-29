@@ -2,9 +2,9 @@
 // To turn accounts on, create a free Firebase project (steps are in README.md) and paste your web app settings here:
 //
 // window.SPARK_ROUTE_FIREBASE = {
-//   apiKey: "AIza...",
-//   authDomain: "your-project.firebaseapp.com",
-//   projectId: "your-project",
-//   appId: "1:1234567890:web:abcdef"
+//   apiKey: "AIzaSyBOQJCsrWbeKxt_Jq6S0yr4ivb5aUvXOPM",
+//   authDomain: "spark-route-f8f20.firebaseapp.com",
+//   projectId: "park-route-f8f20",
+//   appId: "1:99831596984:web:6d60d611ca3ab99f12f14d"
 // };
 window.SPARK_ROUTE_FIREBASE = null;
